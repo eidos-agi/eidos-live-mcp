@@ -1,11 +1,12 @@
 """eidos-live FastMCP server.
 
-Exposes tools for logging session events and benchmark telemetry to Postgres.
-The MCP runs over stdio; a separate dashboard service reads from Postgres.
+Exposes tools for logging session events and benchmark telemetry to the
+live.eidosagi.com dashboard. The MCP runs over stdio; all persistence flows
+through the website's HTTP ingest API (SQLite on a Railway volume).
 
 Hard constraints:
     * No LLM imports. This file never calls anthropic/openai/etc.
-    * Soft deletes only — reads filter on deleted_at IS NULL.
+    * Soft deletes only -- enforced on the server side.
 """
 
 from __future__ import annotations
@@ -82,25 +83,27 @@ def log_event(
     Args:
         summary: One-line description (< 200 chars, auto-trimmed).
         kind: 'action' | 'decision' | 'observation' | 'milestone'.
-        actor: 'claude' | 'human' | 'system'.
-        details: Optional structured payload stored as jsonb.
+        actor: 'claude' | 'human' | 'system' | 'github' | 'thunder' | 'benchmark'.
+        details: Optional structured payload, forwarded to the server.
         icon: Optional icon hint (e.g. 'rocket', 'flame', 'check').
         related_run: Optional run id linking this event to a benchmark run.
         session_id: Overrides env-derived session id if provided.
 
     Returns:
-        The inserted event row as a dict.
+        Response envelope from the ingest API, typically {ok, id, kind}.
     """
-    row = db.insert_event(
-        session_id=session_id or _default_session_id(),
-        actor=_normalize_actor(actor),
-        kind=_normalize_kind(kind),
-        summary=_trim_summary(summary),
-        details=details or {},
-        icon=icon,
-        related_run=related_run,
-    )
-    return {"ok": True, "event": row}
+    payload: dict[str, Any] = {
+        "sessionId": session_id or _default_session_id(),
+        "actor": _normalize_actor(actor),
+        "kind": _normalize_kind(kind),
+        "summary": _trim_summary(summary),
+        "details": details or {},
+    }
+    if icon:
+        payload["icon"] = icon
+    if related_run:
+        payload["relatedRun"] = related_run
+    return db.post_event(payload)
 
 
 # ---------------------------------------------------------------------------
@@ -121,7 +124,7 @@ def run_start(
 
     Args:
         run_id: Stable identifier for the run (caller chosen).
-        gpus: List of GPU specs, e.g. [{'name': 'A100', 'vram_gb': 80, ...}].
+        gpus: List of GPU specs, e.g. [{'name': 'A100', 'vramGB': 80, ...}].
         models: Model ids being benchmarked, e.g. ['llama3.2:1b'].
         prompt_label: Optional human label for the prompt / suite.
         note: Free-form note stored with the run.
@@ -138,29 +141,38 @@ def run_start(
         raise ValueError("models must be a list of strings")
 
     sid = session_id or _default_session_id()
-    run = db.insert_run(
-        run_id=run_id,
-        gpus=gpus,
-        models=models,
-        session_id=sid,
-        prompt_label=prompt_label,
-        note=note,
+    run_payload: dict[str, Any] = {
+        "runId": run_id,
+        "gpus": gpus,
+        "models": models,
+        "sessionId": sid,
+    }
+    if prompt_label:
+        run_payload["promptLabel"] = prompt_label
+    if note:
+        run_payload["note"] = note
+
+    run_resp = db.post_run_start(run_payload)
+
+    event_resp = db.post_event(
+        {
+            "sessionId": sid,
+            "actor": "system",
+            "kind": "milestone",
+            "summary": _trim_summary(
+                f"Run {run_id} started ({len(models)} models x {len(gpus)} gpus)"
+            ),
+            "details": {
+                "run_id": run_id,
+                "prompt_label": prompt_label,
+                "gpus": gpus,
+                "models": models,
+            },
+            "icon": "rocket",
+            "relatedRun": run_id,
+        }
     )
-    event = db.insert_event(
-        session_id=sid,
-        actor="system",
-        kind="milestone",
-        summary=f"Run {run_id} started ({len(models)} models x {len(gpus)} gpus)",
-        details={
-            "run_id": run_id,
-            "prompt_label": prompt_label,
-            "gpus": gpus,
-            "models": models,
-        },
-        icon="rocket",
-        related_run=run_id,
-    )
-    return {"ok": True, "run": run, "event": event}
+    return {"ok": True, "run": run_resp, "event": event_resp}
 
 
 # ---------------------------------------------------------------------------
@@ -184,27 +196,31 @@ def run_end(
         session_id: Optional; falls back to env.
 
     Returns:
-        {ok, run, event} — or {ok: False} if run not found.
+        {ok, run, event}
     """
     if not run_id or not run_id.strip():
         raise ValueError("run_id is required")
 
-    updated = db.update_run_end(run_id=run_id, status=status, note=note)
-    if updated is None:
-        return {"ok": False, "error": f"run {run_id!r} not found or soft-deleted"}
+    run_payload: dict[str, Any] = {"runId": run_id, "status": status}
+    if note:
+        run_payload["note"] = note
 
-    sid = session_id or updated.get("session_id") or _default_session_id()
+    run_resp = db.post_run_end(run_payload)
+
+    sid = session_id or _default_session_id()
     icon = "check" if status == "completed" else "flame"
-    event = db.insert_event(
-        session_id=sid,
-        actor="system",
-        kind="milestone",
-        summary=f"Run {run_id} ended ({status})",
-        details={"run_id": run_id, "status": status, "note": note},
-        icon=icon,
-        related_run=run_id,
+    event_resp = db.post_event(
+        {
+            "sessionId": sid,
+            "actor": "system",
+            "kind": "milestone",
+            "summary": _trim_summary(f"Run {run_id} ended ({status})"),
+            "details": {"run_id": run_id, "status": status, "note": note},
+            "icon": icon,
+            "relatedRun": run_id,
+        }
     )
-    return {"ok": True, "run": updated, "event": event}
+    return {"ok": True, "run": run_resp, "event": event_resp}
 
 
 # ---------------------------------------------------------------------------
@@ -226,23 +242,30 @@ def log_progress(
 ) -> dict[str, Any]:
     """Insert a single progress sample (time-series telemetry).
 
-    Intended for frequent calls during a benchmark run. Returns the inserted row.
+    Intended for frequent calls during a benchmark run. Returns the ingest
+    API response envelope.
     """
     if not run_id or not gpu_id or not model:
         raise ValueError("run_id, gpu_id, and model are required")
 
-    row = db.insert_progress(
-        run_id=run_id,
-        gpu_id=gpu_id,
-        model=model,
-        tok_per_sec=tok_per_sec,
-        use_case=use_case,
-        latency_ms=latency_ms,
-        vram_used_mb=vram_used_mb,
-        eval_idx=eval_idx,
-        eval_total=eval_total,
-    )
-    return {"ok": True, "progress": row}
+    payload: dict[str, Any] = {
+        "runId": run_id,
+        "gpuId": gpu_id,
+        "model": model,
+        "tokPerSec": tok_per_sec,
+    }
+    if use_case is not None:
+        payload["useCase"] = use_case
+    if latency_ms is not None:
+        payload["latencyMs"] = latency_ms
+    if vram_used_mb is not None:
+        payload["vramUsedMb"] = vram_used_mb
+    if eval_idx is not None:
+        payload["evalIdx"] = eval_idx
+    if eval_total is not None:
+        payload["evalTotal"] = eval_total
+
+    return db.post_progress(payload)
 
 
 # ---------------------------------------------------------------------------
@@ -261,25 +284,25 @@ def log_score(
     test_case_id: str | None = None,
     tok_per_sec: float | None = None,
 ) -> dict[str, Any]:
-    """Insert a final eval score for (run, gpu, model, use_case).
-
-    ``dimensions`` is the freeform per-dimension breakdown, e.g.
-    ``{"correctness": 0.9, "completeness": 0.8, "format_quality": 1.0, "conciseness": 0.7}``.
-    """
+    """Insert a final eval score for (run, gpu, model, use_case)."""
     if not run_id or not gpu_id or not model or not use_case:
         raise ValueError("run_id, gpu_id, model, and use_case are required")
 
-    row = db.insert_score(
-        run_id=run_id,
-        gpu_id=gpu_id,
-        model=model,
-        use_case=use_case,
-        composite=composite,
-        dimensions=dimensions,
-        test_case_id=test_case_id,
-        tok_per_sec=tok_per_sec,
-    )
-    return {"ok": True, "score": row}
+    payload: dict[str, Any] = {
+        "runId": run_id,
+        "gpuId": gpu_id,
+        "model": model,
+        "useCase": use_case,
+        "composite": composite,
+    }
+    if dimensions is not None:
+        payload["dimensions"] = dimensions
+    if test_case_id is not None:
+        payload["testCaseId"] = test_case_id
+    if tok_per_sec is not None:
+        payload["tokPerSec"] = tok_per_sec
+
+    return db.post_score(payload)
 
 
 # ---------------------------------------------------------------------------
@@ -293,7 +316,7 @@ def recent_events(
 ) -> list[dict[str, Any]]:
     """Return the most recent events (newest first), optionally scoped to a session."""
     limit = max(1, min(int(limit), 500))
-    return db.select_recent_events(limit=limit, session_id=session_id)
+    return db.get_events(limit=limit, session_id=session_id)
 
 
 # ---------------------------------------------------------------------------
@@ -303,9 +326,13 @@ def recent_events(
 
 @mcp.tool()
 def list_runs(limit: int = 20) -> list[dict[str, Any]]:
-    """Return the most recent runs (newest first)."""
-    limit = max(1, min(int(limit), 200))
-    return db.select_recent_runs(limit=limit)
+    """Return the most recent runs (newest first).
+
+    ``limit`` is accepted for API compatibility; the server returns its
+    configured page (currently 500 runs). Clients may slice the result.
+    """
+    _ = max(1, min(int(limit), 200))
+    return db.get_runs()
 
 
 # ---------------------------------------------------------------------------
@@ -315,33 +342,41 @@ def list_runs(limit: int = 20) -> list[dict[str, Any]]:
 
 @mcp.tool()
 def run_detail(run_id: str) -> dict[str, Any]:
-    """Return a run along with its aggregated progress + scores.
+    """Return a run along with its scores and recent progress events.
 
     Shape:
         {
+          "ok": True,
           "run": {...},
-          "progress": [{...}, ...],   # chronological
-          "scores":   [{...}, ...],   # chronological
-          "summary":  {
+          "scores": [...],
+          "progress": [...],
+          "summary": {
               "progress_count": int,
               "score_count": int,
-              "models": [str, ...],
-              "gpus":   [str, ...],
+              "models": [...],
+              "gpus":   [...],
           }
         }
     """
     if not run_id or not run_id.strip():
         raise ValueError("run_id is required")
 
-    run = db.select_run(run_id)
-    if run is None:
+    detail = db.get_run(run_id)
+    if detail is None:
         return {"ok": False, "error": f"run {run_id!r} not found"}
 
-    progress = db.select_progress_for_run(run_id)
-    scores = db.select_scores_for_run(run_id)
+    run = detail.get("run")
+    scores = detail.get("scores", []) or []
+    progress = db.get_run_events(run_id)
 
-    models = sorted({p["model"] for p in progress} | {s["model"] for s in scores})
-    gpus = sorted({p["gpu_id"] for p in progress} | {s["gpu_id"] for s in scores})
+    models = sorted(
+        {p.get("model", "") for p in progress}
+        | {s.get("model", "") for s in scores}
+    )
+    gpus = sorted(
+        {p.get("gpuId", "") for p in progress}
+        | {s.get("gpuId", "") for s in scores}
+    )
 
     return {
         "ok": True,
@@ -351,8 +386,8 @@ def run_detail(run_id: str) -> dict[str, Any]:
         "summary": {
             "progress_count": len(progress),
             "score_count": len(scores),
-            "models": models,
-            "gpus": gpus,
+            "models": [m for m in models if m],
+            "gpus": [g for g in gpus if g],
         },
     }
 
@@ -364,17 +399,19 @@ def run_detail(run_id: str) -> dict[str, Any]:
 
 @mcp.tool()
 def health() -> dict[str, Any]:
-    """Check DB connectivity and return current event count."""
+    """Check the dashboard API is reachable and the token works on reads."""
     try:
-        ok = db.ping()
-        count = db.count_active_events()
+        info = db.ping()
+        # Also do a trivial read to confirm the API is happy.
+        events = db.get_events(limit=1)
         return {
-            "ok": bool(ok),
-            "db": "connected" if ok else "error",
-            "event_count": count,
+            "ok": True,
+            "url": info.get("url"),
+            "status": info.get("status"),
+            "latest_event_ts": events[0]["ts"] if events else None,
         }
     except Exception as exc:  # noqa: BLE001 - surface the error to the caller
-        return {"ok": False, "db": "error", "error": str(exc)}
+        return {"ok": False, "error": str(exc)}
 
 
 __all__ = [

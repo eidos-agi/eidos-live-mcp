@@ -1,354 +1,161 @@
-"""Postgres connection pool + query helpers for eidos-live.
+"""HTTP client for the live.eidosagi.com ingestion + read API.
 
-All writes respect the soft-delete convention. Reads filter out rows where
-``deleted_at IS NOT NULL``. Connection strings come from ``DATABASE_URL``.
+Replaces the previous direct-Postgres module. All reads and writes flow
+through the website's public API, which persists to a SQLite database on a
+Railway persistent volume.
+
+Environment:
+    EIDOS_LIVE_URL          Base URL (default ``https://live.eidosagi.com``).
+    EIDOS_LIVE_INGEST_TOKEN Shared secret; sent as ``X-Ingest-Token`` on writes.
+
+This module is intentionally a thin facade over the HTTP endpoints. The server
+module (:mod:`eidos_live.server`) validates and normalizes inputs; this file
+cares only about the wire call.
 """
 
 from __future__ import annotations
 
-import json
 import os
-from contextlib import contextmanager
-from datetime import datetime
-from typing import Any, Iterator
+from typing import Any
 
-import psycopg
-from psycopg.rows import dict_row
-from psycopg_pool import ConnectionPool
+import httpx
 
-_POOL: ConnectionPool | None = None
+DEFAULT_BASE_URL = "https://live.eidosagi.com"
+_HTTP_TIMEOUT = httpx.Timeout(connect=5.0, read=15.0, write=15.0, pool=5.0)
+
+_CLIENT: httpx.Client | None = None
 
 
-def _dsn() -> str:
-    dsn = os.environ.get("DATABASE_URL")
-    if not dsn:
+def _base_url() -> str:
+    return os.environ.get("EIDOS_LIVE_URL", DEFAULT_BASE_URL).rstrip("/")
+
+
+def _ingest_token() -> str | None:
+    return os.environ.get("EIDOS_LIVE_INGEST_TOKEN") or None
+
+
+def get_client() -> httpx.Client:
+    """Return a process-scoped httpx.Client.
+
+    We keep a single synchronous client so keep-alive connections get reused
+    across frequent ``log_progress`` calls during a benchmark.
+    """
+    global _CLIENT
+    if _CLIENT is None:
+        _CLIENT = httpx.Client(timeout=_HTTP_TIMEOUT)
+    return _CLIENT
+
+
+def _url(path: str) -> str:
+    if not path.startswith("/"):
+        path = "/" + path
+    return _base_url() + path
+
+
+def _ingest(kind: str, payload: dict[str, Any]) -> dict[str, Any]:
+    """POST {kind, payload} to /api/ingest."""
+    token = _ingest_token()
+    if not token:
         raise RuntimeError(
-            "DATABASE_URL is not set. Point it at your Postgres instance, "
-            "e.g. postgresql://user:pass@host:5432/eidos_live"
+            "EIDOS_LIVE_INGEST_TOKEN is not set. Set it to the same value as "
+            "the website's INGEST_TOKEN."
         )
-    return dsn
+    client = get_client()
+    resp = client.post(
+        _url("/api/ingest"),
+        json={"kind": kind, "payload": payload},
+        headers={"X-Ingest-Token": token, "Content-Type": "application/json"},
+    )
+    resp.raise_for_status()
+    data = resp.json() if resp.content else {}
+    if not isinstance(data, dict):
+        return {"ok": True, "raw": data}
+    return data
 
 
-def get_pool() -> ConnectionPool:
-    """Return (lazily creating) the module-level connection pool."""
-    global _POOL
-    if _POOL is None:
-        _POOL = ConnectionPool(
-            conninfo=_dsn(),
-            min_size=1,
-            max_size=5,
-            kwargs={"row_factory": dict_row, "autocommit": False},
-            open=True,
-        )
-    return _POOL
+def _get(path: str, params: dict[str, Any] | None = None) -> Any:
+    client = get_client()
+    resp = client.get(_url(path), params=params or {})
+    resp.raise_for_status()
+    return resp.json() if resp.content else None
 
 
-@contextmanager
-def connection() -> Iterator[psycopg.Connection]:
-    """Yield a pooled connection; commit on success, rollback on error."""
-    pool = get_pool()
-    with pool.connection() as conn:
-        try:
-            yield conn
-            conn.commit()
-        except Exception:
-            conn.rollback()
-            raise
+# ---------------------------------------------------------------------------
+# Writes
+# ---------------------------------------------------------------------------
 
 
-def _json(value: Any) -> str:
-    """Serialize dicts/lists to JSON text for jsonb columns."""
-    return json.dumps(value, default=_json_default)
+def post_event(payload: dict[str, Any]) -> dict[str, Any]:
+    return _ingest("event", payload)
 
 
-def _json_default(o: Any) -> Any:
-    if isinstance(o, datetime):
-        return o.isoformat()
-    raise TypeError(f"Object of type {type(o).__name__} is not JSON serializable")
+def post_run_start(payload: dict[str, Any]) -> dict[str, Any]:
+    return _ingest("run_start", payload)
 
 
-def _row_to_jsonable(row: dict[str, Any]) -> dict[str, Any]:
-    """Convert datetimes to ISO strings so the row can be returned via MCP JSON."""
-    out: dict[str, Any] = {}
-    for k, v in row.items():
-        if isinstance(v, datetime):
-            out[k] = v.isoformat()
-        else:
-            out[k] = v
-    return out
+def post_run_end(payload: dict[str, Any]) -> dict[str, Any]:
+    return _ingest("run_end", payload)
 
 
-# ---- events ----------------------------------------------------------------
+def post_progress(payload: dict[str, Any]) -> dict[str, Any]:
+    return _ingest("progress", payload)
 
 
-def insert_event(
-    *,
-    session_id: str,
-    actor: str,
-    kind: str,
-    summary: str,
-    details: dict[str, Any] | None = None,
-    icon: str | None = None,
-    related_run: str | None = None,
-) -> dict[str, Any]:
-    sql = """
-        INSERT INTO events (session_id, actor, kind, summary, details, icon, related_run)
-        VALUES (%s, %s, %s, %s, %s::jsonb, %s, %s)
-        RETURNING id, ts, session_id, actor, kind, summary, details, icon, related_run
-    """
-    with connection() as conn, conn.cursor() as cur:
-        cur.execute(
-            sql,
-            (
-                session_id,
-                actor,
-                kind,
-                summary,
-                _json(details or {}),
-                icon,
-                related_run,
-            ),
-        )
-        row = cur.fetchone()
-        assert row is not None
-        return _row_to_jsonable(row)
+def post_score(payload: dict[str, Any]) -> dict[str, Any]:
+    return _ingest("score", payload)
 
 
-def select_recent_events(
-    *, limit: int = 50, session_id: str | None = None
+# ---------------------------------------------------------------------------
+# Reads
+# ---------------------------------------------------------------------------
+
+
+def get_events(
+    limit: int = 50, session_id: str | None = None
 ) -> list[dict[str, Any]]:
+    params: dict[str, Any] = {"limit": limit}
     if session_id:
-        sql = """
-            SELECT id, ts, session_id, actor, kind, summary, details, icon, related_run
-            FROM events
-            WHERE deleted_at IS NULL AND session_id = %s
-            ORDER BY ts DESC
-            LIMIT %s
-        """
-        params: tuple[Any, ...] = (session_id, limit)
-    else:
-        sql = """
-            SELECT id, ts, session_id, actor, kind, summary, details, icon, related_run
-            FROM events
-            WHERE deleted_at IS NULL
-            ORDER BY ts DESC
-            LIMIT %s
-        """
-        params = (limit,)
-
-    with connection() as conn, conn.cursor() as cur:
-        cur.execute(sql, params)
-        return [_row_to_jsonable(r) for r in cur.fetchall()]
+        params["session"] = session_id
+    data = _get("/api/events", params=params)
+    if isinstance(data, dict) and isinstance(data.get("events"), list):
+        return data["events"]
+    return []
 
 
-# ---- runs ------------------------------------------------------------------
+def get_runs() -> list[dict[str, Any]]:
+    data = _get("/api/runs")
+    if isinstance(data, dict) and isinstance(data.get("runs"), list):
+        return data["runs"]
+    return []
 
 
-def insert_run(
-    *,
-    run_id: str,
-    gpus: list[dict[str, Any]],
-    models: list[str],
-    session_id: str | None = None,
-    prompt_label: str | None = None,
-    note: str | None = None,
-) -> dict[str, Any]:
-    sql = """
-        INSERT INTO runs (id, session_id, prompt_label, gpus, models, note)
-        VALUES (%s, %s, %s, %s::jsonb, %s::jsonb, %s)
-        RETURNING id, started_at, ended_at, status, session_id, prompt_label, gpus, models, note
-    """
-    with connection() as conn, conn.cursor() as cur:
-        cur.execute(
-            sql,
-            (run_id, session_id, prompt_label, _json(gpus), _json(models), note),
-        )
-        row = cur.fetchone()
-        assert row is not None
-        return _row_to_jsonable(row)
+def get_run(run_id: str) -> dict[str, Any] | None:
+    try:
+        data = _get(f"/api/runs/{run_id}")
+    except httpx.HTTPStatusError as exc:
+        if exc.response.status_code == 404:
+            return None
+        raise
+    if isinstance(data, dict):
+        return data
+    return None
 
 
-def update_run_end(
-    *, run_id: str, status: str = "completed", note: str | None = None
-) -> dict[str, Any] | None:
-    # If a note is provided we append with a separator; otherwise leave as-is.
-    if note is None:
-        sql = """
-            UPDATE runs
-            SET ended_at = now(), status = %s
-            WHERE id = %s AND deleted_at IS NULL
-            RETURNING id, started_at, ended_at, status, session_id, prompt_label, gpus, models, note
-        """
-        params: tuple[Any, ...] = (status, run_id)
-    else:
-        sql = """
-            UPDATE runs
-            SET ended_at = now(),
-                status = %s,
-                note = CASE
-                    WHEN note IS NULL OR note = '' THEN %s
-                    ELSE note || E'\n' || %s
-                END
-            WHERE id = %s AND deleted_at IS NULL
-            RETURNING id, started_at, ended_at, status, session_id, prompt_label, gpus, models, note
-        """
-        params = (status, note, note, run_id)
-
-    with connection() as conn, conn.cursor() as cur:
-        cur.execute(sql, params)
-        row = cur.fetchone()
-        return _row_to_jsonable(row) if row else None
+def get_run_events(run_id: str) -> list[dict[str, Any]]:
+    data = _get(f"/api/runs/{run_id}/events")
+    if isinstance(data, dict) and isinstance(data.get("events"), list):
+        return data["events"]
+    return []
 
 
-def select_recent_runs(limit: int = 20) -> list[dict[str, Any]]:
-    sql = """
-        SELECT id, started_at, ended_at, status, session_id, prompt_label, gpus, models, note
-        FROM runs
-        WHERE deleted_at IS NULL
-        ORDER BY started_at DESC
-        LIMIT %s
-    """
-    with connection() as conn, conn.cursor() as cur:
-        cur.execute(sql, (limit,))
-        return [_row_to_jsonable(r) for r in cur.fetchall()]
-
-
-def select_run(run_id: str) -> dict[str, Any] | None:
-    sql = """
-        SELECT id, started_at, ended_at, status, session_id, prompt_label, gpus, models, note
-        FROM runs
-        WHERE id = %s AND deleted_at IS NULL
-    """
-    with connection() as conn, conn.cursor() as cur:
-        cur.execute(sql, (run_id,))
-        row = cur.fetchone()
-        return _row_to_jsonable(row) if row else None
-
-
-# ---- progress --------------------------------------------------------------
-
-
-def insert_progress(
-    *,
-    run_id: str,
-    gpu_id: str,
-    model: str,
-    tok_per_sec: float | None,
-    use_case: str | None = None,
-    latency_ms: float | None = None,
-    vram_used_mb: float | None = None,
-    eval_idx: int | None = None,
-    eval_total: int | None = None,
-) -> dict[str, Any]:
-    sql = """
-        INSERT INTO progress
-            (run_id, gpu_id, model, use_case, tok_per_sec, latency_ms,
-             vram_used_mb, eval_idx, eval_total)
-        VALUES (%s, %s, %s, %s, %s, %s, %s, %s, %s)
-        RETURNING id, ts, run_id, gpu_id, model, use_case, tok_per_sec,
-                  latency_ms, vram_used_mb, eval_idx, eval_total
-    """
-    with connection() as conn, conn.cursor() as cur:
-        cur.execute(
-            sql,
-            (
-                run_id,
-                gpu_id,
-                model,
-                use_case,
-                tok_per_sec,
-                latency_ms,
-                vram_used_mb,
-                eval_idx,
-                eval_total,
-            ),
-        )
-        row = cur.fetchone()
-        assert row is not None
-        return _row_to_jsonable(row)
-
-
-def select_progress_for_run(run_id: str, limit: int = 1000) -> list[dict[str, Any]]:
-    sql = """
-        SELECT id, ts, run_id, gpu_id, model, use_case, tok_per_sec,
-               latency_ms, vram_used_mb, eval_idx, eval_total
-        FROM progress
-        WHERE run_id = %s
-        ORDER BY ts ASC
-        LIMIT %s
-    """
-    with connection() as conn, conn.cursor() as cur:
-        cur.execute(sql, (run_id, limit))
-        return [_row_to_jsonable(r) for r in cur.fetchall()]
-
-
-# ---- scores ----------------------------------------------------------------
-
-
-def insert_score(
-    *,
-    run_id: str,
-    gpu_id: str,
-    model: str,
-    use_case: str,
-    composite: float | None,
-    dimensions: dict[str, Any] | None = None,
-    test_case_id: str | None = None,
-    tok_per_sec: float | None = None,
-) -> dict[str, Any]:
-    sql = """
-        INSERT INTO scores
-            (run_id, gpu_id, model, use_case, test_case_id, composite,
-             dimensions, tok_per_sec)
-        VALUES (%s, %s, %s, %s, %s, %s, %s::jsonb, %s)
-        RETURNING id, run_id, gpu_id, model, use_case, test_case_id,
-                  composite, dimensions, tok_per_sec, recorded_at
-    """
-    with connection() as conn, conn.cursor() as cur:
-        cur.execute(
-            sql,
-            (
-                run_id,
-                gpu_id,
-                model,
-                use_case,
-                test_case_id,
-                composite,
-                _json(dimensions) if dimensions is not None else None,
-                tok_per_sec,
-            ),
-        )
-        row = cur.fetchone()
-        assert row is not None
-        return _row_to_jsonable(row)
-
-
-def select_scores_for_run(run_id: str) -> list[dict[str, Any]]:
-    sql = """
-        SELECT id, run_id, gpu_id, model, use_case, test_case_id, composite,
-               dimensions, tok_per_sec, recorded_at
-        FROM scores
-        WHERE run_id = %s
-        ORDER BY recorded_at ASC
-    """
-    with connection() as conn, conn.cursor() as cur:
-        cur.execute(sql, (run_id,))
-        return [_row_to_jsonable(r) for r in cur.fetchall()]
-
-
-# ---- health ----------------------------------------------------------------
-
-
-def count_active_events() -> int:
-    sql = "SELECT COUNT(*)::bigint AS n FROM events WHERE deleted_at IS NULL"
-    with connection() as conn, conn.cursor() as cur:
-        cur.execute(sql)
-        row = cur.fetchone()
-        return int(row["n"]) if row else 0
-
-
-def ping() -> bool:
-    with connection() as conn, conn.cursor() as cur:
-        cur.execute("SELECT 1 AS ok")
-        row = cur.fetchone()
-        return bool(row and row.get("ok") == 1)
+def ping() -> dict[str, Any]:
+    """Health check: a cheap GET against /api/events?limit=1."""
+    client = get_client()
+    url = _url("/api/events")
+    resp = client.get(url, params={"limit": 1})
+    resp.raise_for_status()
+    return {
+        "ok": True,
+        "url": _base_url(),
+        "status": resp.status_code,
+    }
