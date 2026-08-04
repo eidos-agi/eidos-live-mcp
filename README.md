@@ -1,3 +1,5 @@
+> **[RETIRED]** 2026-08-04. See [RETIRED.md](./RETIRED.md).
+
 # eidos-live
 
 MCP server that lets Claude (and other agents) log session events and benchmark
